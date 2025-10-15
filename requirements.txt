@@ -1,0 +1,2 @@
+# Requirements for the ros2midi package
+python-rtmidi>=1.4.0

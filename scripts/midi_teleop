@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+
+import sys
+import rclpy
+from rclpy.node import Node
+from geometry_msgs.msg import Twist
+import rtmidi
+import threading
+import time
+
+
+class MidiTeleopNode(Node):
+    def __init__(self):
+        super().__init__('midi_teleop')
+        
+        # Create publisher for cmd_vel
+        self.cmd_vel_pub = self.create_publisher(Twist, 'cmd_vel', 10)
+        
+        # MIDI setup
+        self.midiin = rtmidi.MidiIn()
+        available_ports = self.midiin.get_ports()
+        
+        if available_ports:
+            self.get_logger().info(f"Available MIDI ports: {available_ports}")
+            
+            # Prefer MPK mini 3 if available
+            mpk_port_index = None
+            for i, port in enumerate(available_ports):
+                if 'MPK mini 3' in port:
+                    mpk_port_index = i
+                    break
+            
+            if mpk_port_index is not None:
+                self.midiin.open_port(mpk_port_index)
+                self.get_logger().info(f"Opened preferred MIDI port: {available_ports[mpk_port_index]}")
+            else:
+                # Use the first available port if MPK mini 3 not found
+                self.midiin.open_port(0)
+                self.get_logger().info(f"MPK mini 3 not found, using: {available_ports[0]}")
+        else:
+            self.get_logger().warn("No MIDI input ports available! Creating virtual port.")
+            self.midiin.open_virtual_port("ROS2 MIDI Input")
+        
+        # Set MIDI callback
+        self.midiin.set_callback(self.midi_callback)
+        
+        # Current velocity command
+        self.current_twist = Twist()
+        
+        # Movement parameters
+        self.max_linear_speed = 1.0  # m/s
+        self.max_angular_speed = 2.0  # rad/s
+        
+        # Key mapping (MIDI note numbers)
+        self.key_mapping = {
+            60: 'forward',    # C4
+            62: 'backward',   # D4
+            64: 'left',       # E4
+            65: 'right',      # F4
+            67: 'stop',       # G4
+        }
+        
+        # Active keys tracking
+        self.active_keys = set()
+        
+        # Timer for publishing cmd_vel
+        self.timer = self.create_timer(0.1, self.publish_cmd_vel)
+        
+        self.get_logger().info("MIDI Teleop Node initialized!")
+        self.get_logger().info("Key mapping:")
+        self.get_logger().info("  C4 (60): Forward")
+        self.get_logger().info("  D4 (62): Backward") 
+        self.get_logger().info("  E4 (64): Turn Left")
+        self.get_logger().info("  F4 (65): Turn Right")
+        self.get_logger().info("  G4 (67): Stop")
+
+    def midi_callback(self, event, data=None):
+        """Handle MIDI input events"""
+        try:
+            message, deltatime = event
+            
+            if len(message) >= 3:
+                status = message[0]
+                note = message[1]
+                velocity = message[2]
+                
+                # Note on (144-159) or note off (128-143)
+                if 144 <= status <= 159 and velocity > 0:  # Note on
+                    if note in self.key_mapping:
+                        self.active_keys.add(note)
+                        action = self.key_mapping[note]
+                        self.get_logger().info(f"Key pressed: {note} -> {action}")
+                        
+                elif (128 <= status <= 143) or (144 <= status <= 159 and velocity == 0):  # Note off
+                    if note in self.key_mapping and note in self.active_keys:
+                        self.active_keys.discard(note)
+                        action = self.key_mapping[note]
+                        self.get_logger().info(f"Key released: {note} -> {action}")
+        except Exception as e:
+            self.get_logger().error(f"Error in MIDI callback: {e}")
+
+    def publish_cmd_vel(self):
+        """Publish velocity commands based on active keys"""
+        try:
+            twist = Twist()
+            
+            # Process active keys
+            if 67 in self.active_keys:  # Stop key (G4)
+                # Stop overrides everything
+                twist.linear.x = 0.0
+                twist.angular.z = 0.0
+            else:
+                # Linear movement
+                if 60 in self.active_keys:  # Forward (C4)
+                    twist.linear.x = self.max_linear_speed
+                elif 62 in self.active_keys:  # Backward (D4)
+                    twist.linear.x = -self.max_linear_speed
+                    
+                # Angular movement
+                if 64 in self.active_keys:  # Left (E4)
+                    twist.angular.z = self.max_angular_speed
+                elif 65 in self.active_keys:  # Right (F4)
+                    twist.angular.z = -self.max_angular_speed
+            
+            # Only publish if there's a change or if we have active movement
+            if (twist.linear.x != self.current_twist.linear.x or 
+                twist.angular.z != self.current_twist.angular.z):
+                
+                self.current_twist = twist
+                self.cmd_vel_pub.publish(twist)
+                
+                if twist.linear.x != 0.0 or twist.angular.z != 0.0:
+                    self.get_logger().info(f"Publishing: linear.x={twist.linear.x:.2f}, angular.z={twist.angular.z:.2f}")
+        except Exception as e:
+            self.get_logger().error(f"Error in publish_cmd_vel: {e}")
+
+    def destroy_node(self):
+        """Clean up MIDI resources"""
+        if hasattr(self, 'midiin'):
+            self.midiin.close_port()
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    
+    try:
+        node = MidiTeleopNode()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"Error: {e}")
+    finally:
+        try:
+            if node is not None:
+                node.destroy_node()
+        except Exception:
+            pass
+        try:
+            if rclpy.ok():
+                rclpy.shutdown()
+        except Exception:
+            pass
+
+
+if __name__ == '__main__':
+    main()
